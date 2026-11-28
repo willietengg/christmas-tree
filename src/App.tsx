@@ -103,17 +103,6 @@ extend({ FoliageMaterial });
 // 帧率掉的时候 delta 很大，直接用 delta*k 会冲过头（星星会变巨大）。这个写法永远在 0~1 之间。
 const ease = (k: number, delta: number) => 1 - Math.exp(-k * Math.min(delta, 0.1));
 
-// 手势/按钮 → 场景的共享控制值。每帧直接读写，不经过 React（避免整页每帧重画而卡顿）
-const control = {
-  spreadTarget: 1, // 0 = 完整的树，1 = 完全散开；手张开多少就是多少
-  spread: 1,       // 平滑后的当前值（Experience 每帧更新）
-  rotHand: 0,      // 转手腕给的速度 rad/s
-  rotKey: 0,       // 键盘 ← → 给的速度
-};
-const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
-// 本地开发时可以在浏览器控制台用 __tree.spreadTarget = 0.5 测试（上线版本没有）
-if (import.meta.env.DEV) (window as any).__tree = control;
-
 // --- Helper: Tree Shape ---
 const getTreePosition = () => {
   const h = CONFIG.tree.height; const rBase = CONFIG.tree.radius;
@@ -124,7 +113,7 @@ const getTreePosition = () => {
 };
 
 // --- Component: Foliage ---
-const Foliage = () => {
+const Foliage = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
   const materialRef = useRef<any>(null);
   const { positions, targetPositions, randoms, colors, sparkles } = useMemo(() => {
     const count = CONFIG.counts.foliage;
@@ -158,7 +147,8 @@ const Foliage = () => {
   useFrame((rootState, delta) => {
     if (materialRef.current) {
       materialRef.current.uTime = rootState.clock.elapsedTime;
-      materialRef.current.uProgress = MathUtils.damp(materialRef.current.uProgress, 1 - control.spread, 8, delta);
+      const targetProgress = state === 'FORMED' ? 1 : 0;
+      materialRef.current.uProgress = MathUtils.damp(materialRef.current.uProgress, targetProgress, 1.5, delta);
     }
   });
   return (
@@ -177,7 +167,7 @@ const Foliage = () => {
 };
 
 // --- Component: Photo Ornaments (Double-Sided Polaroid) ---
-const PhotoOrnaments = ({ photos }: { photos: string[] }) => {
+const PhotoOrnaments = ({ state, photos }: { state: 'CHAOS' | 'FORMED', photos: string[] }) => {
   const textures = useTexture(photos);
   const count = CONFIG.counts.ornaments;
   const groupRef = useRef<THREE.Group>(null);
@@ -219,35 +209,31 @@ const PhotoOrnaments = ({ photos }: { photos: string[] }) => {
     });
   }, [textures, count]);
 
-  const desired = useMemo(() => new THREE.Vector3(), []);
-  const lookTarget = useMemo(() => new THREE.Vector3(), []);
-  const qChaos = useMemo(() => new THREE.Quaternion(), []);
-
   useFrame((stateObj, delta) => {
     if (!groupRef.current) return;
-    const s = control.spread; // 0 = 在树上，1 = 散到最远
+    const isFormed = state === 'FORMED';
     const time = stateObj.clock.elapsedTime;
 
     groupRef.current.children.forEach((group, i) => {
-      const o = data[i];
-      // 位置 = 树上的位置 和 散开位置 之间，按手张开的程度取中间点
-      desired.copy(o.targetPos).lerp(o.chaosPos, s);
-      o.currentPos.lerp(desired, ease(3 + o.weight * 2, delta));
-      group.position.copy(o.currentPos);
+      const objData = data[i];
+      const target = isFormed ? objData.targetPos : objData.chaosPos;
 
-      // 在树上：照片朝外，轻轻晃
-      lookTarget.set(group.position.x * 2, group.position.y + 0.5, group.position.z * 2);
-      group.lookAt(lookTarget);
-      group.rotation.x += Math.sin(time * o.wobbleSpeed + o.wobbleOffset) * 0.05;
-      group.rotation.z += Math.cos(time * o.wobbleSpeed * 0.8 + o.wobbleOffset) * 0.05;
+      objData.currentPos.lerp(target, ease(isFormed ? 0.8 * objData.weight : 0.5, delta));
+      group.position.copy(objData.currentPos);
 
-      // 散开时：自己慢慢翻转；越散开越接近自由翻转
-      o.chaosRotation.x += delta * o.rotationSpeed.x;
-      o.chaosRotation.y += delta * o.rotationSpeed.y;
-      o.chaosRotation.z += delta * o.rotationSpeed.z;
-      if (s > 0.001) {
-        qChaos.setFromEuler(o.chaosRotation);
-        group.quaternion.slerp(qChaos, Math.min(1, s * 1.3));
+      if (isFormed) {
+         const targetLookPos = new THREE.Vector3(group.position.x * 2, group.position.y + 0.5, group.position.z * 2);
+         group.lookAt(targetLookPos);
+
+         const wobbleX = Math.sin(time * objData.wobbleSpeed + objData.wobbleOffset) * 0.05;
+         const wobbleZ = Math.cos(time * objData.wobbleSpeed * 0.8 + objData.wobbleOffset) * 0.05;
+         group.rotation.x += wobbleX;
+         group.rotation.z += wobbleZ;
+
+      } else {
+         group.rotation.x += delta * objData.rotationSpeed.x;
+         group.rotation.y += delta * objData.rotationSpeed.y;
+         group.rotation.z += delta * objData.rotationSpeed.z;
       }
     });
   });
@@ -255,7 +241,7 @@ const PhotoOrnaments = ({ photos }: { photos: string[] }) => {
   return (
     <group ref={groupRef}>
       {data.map((obj, i) => (
-        <group key={i} scale={[obj.scale, obj.scale, obj.scale]}>
+        <group key={i} scale={[obj.scale, obj.scale, obj.scale]} rotation={state === 'CHAOS' ? obj.chaosRotation : [0,0,0]}>
           {/* 正面 */}
           <group position={[0, 0, 0.015]}>
             <mesh geometry={photoGeometry}>
@@ -291,7 +277,7 @@ const PhotoOrnaments = ({ photos }: { photos: string[] }) => {
 };
 
 // --- Component: Christmas Elements ---
-const ChristmasElements = () => {
+const ChristmasElements = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
   const count = CONFIG.counts.elements;
   const groupRef = useRef<THREE.Group>(null);
 
@@ -321,15 +307,14 @@ const ChristmasElements = () => {
     });
   }, [boxGeometry, sphereGeometry, caneGeometry]);
 
-  const desired = useMemo(() => new THREE.Vector3(), []);
   useFrame((_, delta) => {
     if (!groupRef.current) return;
-    const s = control.spread;
+    const isFormed = state === 'FORMED';
     groupRef.current.children.forEach((child, i) => {
       const mesh = child as THREE.Mesh;
       const objData = data[i];
-      desired.copy(objData.targetPos).lerp(objData.chaosPos, s);
-      objData.currentPos.lerp(desired, ease(4, delta));
+      const target = isFormed ? objData.targetPos : objData.chaosPos;
+      objData.currentPos.lerp(target, ease(1.5, delta));
       mesh.position.copy(objData.currentPos);
       mesh.rotation.x += delta * objData.rotationSpeed.x; mesh.rotation.y += delta * objData.rotationSpeed.y; mesh.rotation.z += delta * objData.rotationSpeed.z;
     });
@@ -347,7 +332,7 @@ const ChristmasElements = () => {
 };
 
 // --- Component: Fairy Lights ---
-const FairyLights = () => {
+const FairyLights = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
   const count = CONFIG.counts.lights;
   const groupRef = useRef<THREE.Group>(null);
   const geometry = useMemo(() => new THREE.SphereGeometry(0.8, 8, 8), []);
@@ -364,19 +349,18 @@ const FairyLights = () => {
     });
   }, []);
 
-  const desired = useMemo(() => new THREE.Vector3(), []);
   useFrame((stateObj, delta) => {
     if (!groupRef.current) return;
-    const s = control.spread;
+    const isFormed = state === 'FORMED';
     const time = stateObj.clock.elapsedTime;
     groupRef.current.children.forEach((child, i) => {
       const objData = data[i];
-      desired.copy(objData.targetPos).lerp(objData.chaosPos, s);
-      objData.currentPos.lerp(desired, ease(5, delta));
+      const target = isFormed ? objData.targetPos : objData.chaosPos;
+      objData.currentPos.lerp(target, ease(2.0, delta));
       const mesh = child as THREE.Mesh;
       mesh.position.copy(objData.currentPos);
       const intensity = (Math.sin(time * objData.speed + objData.timeOffset) + 1) / 2;
-      if (mesh.material) { (mesh.material as THREE.MeshStandardMaterial).emissiveIntensity = MathUtils.lerp(1.6 + intensity * 2.6, 0.4 + intensity * 0.6, s); }
+      if (mesh.material) { (mesh.material as THREE.MeshStandardMaterial).emissiveIntensity = isFormed ? 1.6 + intensity * 2.6 : 0.4 + intensity * 0.6; }
     });
   });
 
@@ -390,7 +374,7 @@ const FairyLights = () => {
 };
 
 // --- Component: Top Star (No Photo, Pure Gold 3D Star) ---
-const TopStar = () => {
+const TopStar = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
   const groupRef = useRef<THREE.Group>(null);
 
   const starShape = useMemo(() => {
@@ -424,8 +408,8 @@ const TopStar = () => {
   useFrame((_, delta) => {
     if (groupRef.current) {
       groupRef.current.rotation.y += delta * 0.5;
-      const targetScale = clamp01(1 - control.spread * 1.6); // 树散开一点，星星就先缩小
-      groupRef.current.scale.lerp(new THREE.Vector3(targetScale, targetScale, targetScale), ease(6, delta));
+      const targetScale = state === 'FORMED' ? 1 : 0;
+      groupRef.current.scale.lerp(new THREE.Vector3(targetScale, targetScale, targetScale), ease(3, delta));
     }
   });
 
@@ -589,17 +573,13 @@ const ShootingStar = () => {
 };
 
 // --- Main Scene Experience ---
-const Experience = ({ photos }: { photos: string[] | null }) => {
+const Experience = ({ sceneState, rotationSpeed, photos }: { sceneState: 'CHAOS' | 'FORMED', rotationSpeed: number, photos: string[] | null }) => {
   const controlsRef = useRef<any>(null);
   // rotationSpeed is in radians per second. Rotate the tree group directly:
   // OrbitControls' damping was swallowing most of setAzimuthalAngle's change.
   const treeRef = useRef<THREE.Group>(null);
   const currentSpeed = useRef(0);
   useFrame((_, delta) => {
-    // 散开程度：跟手很快，但不抖
-    control.spread = MathUtils.damp(control.spread, control.spreadTarget, 7, delta);
-    const rotationSpeed = control.rotHand + control.rotKey;
-    if (controlsRef.current) controlsRef.current.autoRotate = rotationSpeed === 0 && control.spread < 0.3;
     // Inertia: speed up quickly, slow down gently (the tree coasts after a fast twist).
     const cur = currentSpeed.current;
     const reversing = rotationSpeed !== 0 && cur !== 0 && Math.sign(rotationSpeed) !== Math.sign(cur);
@@ -612,7 +592,7 @@ const Experience = ({ photos }: { photos: string[] | null }) => {
   return (
     <>
       <PerspectiveCamera makeDefault position={[0, 8, 60]} fov={45} />
-      <OrbitControls ref={controlsRef} enablePan={false} enableZoom={true} minDistance={30} maxDistance={120} autoRotateSpeed={0.3} maxPolarAngle={Math.PI / 1.7} />
+      <OrbitControls ref={controlsRef} enablePan={false} enableZoom={true} minDistance={30} maxDistance={120} autoRotate={rotationSpeed === 0 && sceneState === 'FORMED'} autoRotateSpeed={0.3} maxPolarAngle={Math.PI / 1.7} />
 
       <color attach="background" args={['#05040f']} />
       <DreamySky />
@@ -626,12 +606,12 @@ const Experience = ({ photos }: { photos: string[] | null }) => {
       <pointLight position={[0, -20, 10]} intensity={30} color="#B8C8FF" />
 
       <group ref={treeRef} position={[0, -6, 0]}>
-        <Foliage />
+        <Foliage state={sceneState} />
         <Suspense fallback={null}>
-           {photos && <PhotoOrnaments photos={photos} />}
-           <ChristmasElements />
-           <FairyLights />
-           <TopStar />
+           {photos && <PhotoOrnaments state={sceneState} photos={photos} />}
+           <ChristmasElements state={sceneState} />
+           <FairyLights state={sceneState} />
+           <TopStar state={sceneState} />
         </Suspense>
         <Sparkles count={500} scale={50} size={7} speed={0.3} opacity={0.5} color={CONFIG.colors.silver} />
         <Sparkles count={250} scale={40} size={10} speed={0.2} opacity={0.45} color="#FFE2A8" />
@@ -646,144 +626,104 @@ const Experience = ({ photos }: { photos: string[] | null }) => {
 };
 
 // --- Gesture Controller ---
-// 手张开多少 → 树散开多少（0% 拳头 = 树，100% 手掌全开 = 散到最远）；转手腕 → 转树
-const GestureController = ({ onFormedChange, onStatus, debugMode }: { onFormedChange: (formed: boolean) => void, onStatus: (s: string) => void, debugMode: boolean }) => {
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const GestureController = ({ onGesture, onMove, onStatus, debugMode }: any) => {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const debugRef = useRef(debugMode);
-  debugRef.current = debugMode; // 切换 DEBUG 不再重启摄像头
 
   useEffect(() => {
-    let cancelled = false;
-    let gestureRecognizer: GestureRecognizer | null = null;
-    let stream: MediaStream | null = null;
-    let requestRef = 0;
-    let lastVideoTime = -1;
-    // 转手腕速度
+    let gestureRecognizer: GestureRecognizer;
+    let requestRef: number;
+    // For twist speed (how fast the hand is turning)
     let prevAngle: number | null = null, prevTime = 0, twistVel = 0;
-    // 手张开程度（平滑后）
-    let openSmooth: number | null = null;
-    let lastFormed: boolean | null = null;
 
     const setup = async () => {
       onStatus("DOWNLOADING AI...");
       try {
         const vision = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm");
-        if (cancelled) return;
         gestureRecognizer = await GestureRecognizer.createFromOptions(vision, {
           baseOptions: {
             modelAssetPath: "https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task",
             delegate: "GPU"
           },
           runningMode: "VIDEO",
-          numHands: 1,
-          // 放宽一点，手不容易"跟丢"
-          minHandDetectionConfidence: 0.4,
-          minHandPresenceConfidence: 0.4,
-          minTrackingConfidence: 0.4,
+          numHands: 1
         });
-        if (cancelled) return;
         onStatus("REQUESTING CAMERA...");
         if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-          stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } } });
-          if (cancelled) { stream.getTracks().forEach(t => t.stop()); return; }
+          const stream = await navigator.mediaDevices.getUserMedia({ video: true });
           if (videoRef.current) {
             videoRef.current.srcObject = stream;
-            await videoRef.current.play().catch(() => {});
+            videoRef.current.play();
             onStatus("AI READY: SHOW HAND");
             predictWebcam();
           }
         } else {
-          onStatus("ERROR: CAMERA PERMISSION DENIED");
+            onStatus("ERROR: CAMERA PERMISSION DENIED");
         }
       } catch (err: any) {
-        if (!cancelled) onStatus(`ERROR: ${err.message || 'MODEL FAILED'}`);
+        onStatus(`ERROR: ${err.message || 'MODEL FAILED'}`);
       }
     };
 
     const predictWebcam = () => {
-      if (cancelled) return;
-      const video = videoRef.current, canvas = canvasRef.current;
-      // 只在摄像头有新画面时才识别，省下来的时间给 3D 画面
-      if (gestureRecognizer && video && canvas && video.videoWidth > 0 && video.currentTime !== lastVideoTime) {
-        lastVideoTime = video.currentTime;
-        const debug = debugRef.current;
-        const results = gestureRecognizer.recognizeForVideo(video, performance.now());
+      if (gestureRecognizer && videoRef.current && canvasRef.current) {
+        if (videoRef.current.videoWidth > 0) {
+            const results = gestureRecognizer.recognizeForVideo(videoRef.current, Date.now());
+            const ctx = canvasRef.current.getContext("2d");
+            if (ctx && debugMode) {
+                ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
+                canvasRef.current.width = videoRef.current.videoWidth; canvasRef.current.height = videoRef.current.videoHeight;
+                if (results.landmarks) for (const landmarks of results.landmarks) {
+                        const drawingUtils = new DrawingUtils(ctx);
+                        drawingUtils.drawConnectors(landmarks, GestureRecognizer.HAND_CONNECTIONS, { color: "#FFD700", lineWidth: 2 });
+                        drawingUtils.drawLandmarks(landmarks, { color: "#FF0000", lineWidth: 1 });
+                }
+            } else if (ctx && !debugMode) ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
 
-        const ctx = canvas.getContext("2d");
-        if (ctx) {
-          if (debug) {
-            canvas.width = video.videoWidth; canvas.height = video.videoHeight;
-            const drawingUtils = new DrawingUtils(ctx);
-            for (const landmarks of results.landmarks) {
-              drawingUtils.drawConnectors(landmarks, GestureRecognizer.HAND_CONNECTIONS, { color: "#FFC2D6", lineWidth: 2 });
-              drawingUtils.drawLandmarks(landmarks, { color: "#F7D9A8", lineWidth: 1 });
-            }
-          } else ctx.clearRect(0, 0, canvas.width, canvas.height);
+            if (results.gestures.length > 0) {
+              const name = results.gestures[0][0].categoryName; const score = results.gestures[0][0].score;
+              if (score > 0.4) {
+                 if (name === "Open_Palm") onGesture("CHAOS"); if (name === "Closed_Fist") onGesture("FORMED");
+                 if (debugMode) onStatus(`DETECTED: ${name}`);
+              }
+              if (results.landmarks.length > 0) {
+                // Twist the hand like a knob. Angle of wrist (0) -> middle-finger base (9),
+                // measured as the user sees it (mirrored): 0° = upright,
+                // + = clockwise (tree turns right), - = counter-clockwise (tree turns left).
+                // Works with a fist or an open palm.
+                const wrist = results.landmarks[0][0], knuckle = results.landmarks[0][9];
+                const dx = -(knuckle.x - wrist.x);   // mirrored
+                const up = wrist.y - knuckle.y;      // image y points down
+                const angleDeg = Math.atan2(dx, up) * 180 / Math.PI;
+                const DEAD = 15, FULL = 60, MAX_SPEED = 2.5; // degrees, degrees, rad/s
+                const strength = Math.min(1, Math.max(0, (Math.abs(angleDeg) - DEAD) / (FULL - DEAD)));
+                const steady = Math.sign(angleDeg) * strength * MAX_SPEED;
+
+                // Twist faster -> spin faster. Smoothed hand angular velocity (deg/s).
+                const now = performance.now();
+                if (prevAngle !== null && now > prevTime) {
+                  const v = (angleDeg - prevAngle) / ((now - prevTime) / 1000);
+                  twistVel = twistVel * 0.6 + v * 0.4;
+                }
+                prevAngle = angleDeg; prevTime = now;
+                // Only count twisting AWAY from upright, so bringing the hand back doesn't spin it the other way.
+                const outward = Math.sign(twistVel) === Math.sign(angleDeg) && Math.abs(angleDeg) > 5;
+                const FLICK_MIN = 60, FLICK_GAIN = 0.02, FLICK_MAX = 9; // deg/s, (rad/s)/(deg/s), rad/s
+                const flick = outward
+                  ? Math.sign(twistVel) * Math.min(FLICK_MAX, Math.max(0, Math.abs(twistVel) - FLICK_MIN) * FLICK_GAIN)
+                  : 0;
+                onMove(steady + flick);
+                if (debugMode) onStatus(`TWIST ${angleDeg.toFixed(0)}° · SPEED ${twistVel.toFixed(0)}°/s`);
+              }
+            } else { onMove(0); prevAngle = null; twistVel = 0; if (debugMode) onStatus("AI READY: NO HAND"); }
         }
-
-        if (results.landmarks.length > 0) {
-          const lm = results.landmarks[0];
-          const aspect = video.videoWidth / video.videoHeight; // x、y 的比例不同，要校正才不会被转手影响
-
-          // ---- 手张开多少：用 3D 坐标量每根手指"有多直" ----
-          // 直度 = 指根到指尖的直线距离 ÷ 手指三节的总长。伸直 ≈ 1.0，握拳 ≈ 0.4。
-          // 用 3D 是因为手指是往镜头方向弯的，平面画面里看不准；也不受手掌倾斜、离镜头远近影响。
-          const w3 = results.worldLandmarks?.[0];
-          const pts = w3 && w3.length === 21 ? w3 : lm;
-          const d3 = (a: number, b: number) => Math.hypot(pts[a].x - pts[b].x, pts[a].y - pts[b].y, pts[a].z - pts[b].z);
-          const fingers = [[5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16], [17, 18, 19, 20]];
-          let sum = 0;
-          for (const [mcp, pip, dip, tip] of fingers) {
-            const straight = d3(mcp, tip) / Math.max(1e-6, d3(mcp, pip) + d3(pip, dip) + d3(dip, tip));
-            sum += clamp01((straight - 0.42) / (0.97 - 0.42));
-          }
-          const open = clamp01((sum / 4 - 0.05) / 0.9); // 两头留一点余地：拳头一定是 0，张满一定是 1
-          openSmooth = openSmooth === null ? open : openSmooth + (open - openSmooth) * 0.5;
-          control.spreadTarget = openSmooth;
-          const formed = openSmooth < 0.5;
-          if (formed !== lastFormed) { lastFormed = formed; onFormedChange(formed); }
-
-          // ---- 转手腕：手腕(0) → 中指根(9) 的角度，以自己眼睛看的方向为准 ----
-          const wrist = lm[0], knuckle = lm[9];
-          const dx = -(knuckle.x - wrist.x) * aspect; // 镜像
-          const up = wrist.y - knuckle.y;             // 图像 y 向下
-          const angleDeg = Math.atan2(dx, up) * 180 / Math.PI;
-          const DEAD = 15, FULL = 60, MAX_SPEED = 2.5;
-          const strength = clamp01((Math.abs(angleDeg) - DEAD) / (FULL - DEAD));
-          const steady = Math.sign(angleDeg) * strength * MAX_SPEED;
-          // 转得越快，树转得越快
-          const now = performance.now();
-          if (prevAngle !== null && now > prevTime) {
-            const v = (angleDeg - prevAngle) / ((now - prevTime) / 1000);
-            twistVel = twistVel * 0.6 + v * 0.4;
-          }
-          prevAngle = angleDeg; prevTime = now;
-          const outward = Math.sign(twistVel) === Math.sign(angleDeg) && Math.abs(angleDeg) > 5;
-          const FLICK_MIN = 60, FLICK_GAIN = 0.02, FLICK_MAX = 9;
-          const flick = outward ? Math.sign(twistVel) * Math.min(FLICK_MAX, Math.max(0, Math.abs(twistVel) - FLICK_MIN) * FLICK_GAIN) : 0;
-          control.rotHand = steady + flick;
-
-          if (debug) onStatus(`OPEN ${(openSmooth * 100).toFixed(0)}% · TWIST ${angleDeg.toFixed(0)}°`);
-        } else {
-          // 手离开镜头：树停在当下的样子，不乱跳
-          control.rotHand = 0; prevAngle = null; twistVel = 0;
-          if (debug) onStatus("AI READY: NO HAND");
-        }
+        requestRef = requestAnimationFrame(predictWebcam);
       }
-      requestRef = requestAnimationFrame(predictWebcam);
     };
-
     setup();
-    return () => {
-      cancelled = true;
-      cancelAnimationFrame(requestRef);
-      stream?.getTracks().forEach(t => t.stop());
-      gestureRecognizer?.close();
-      control.rotHand = 0;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    return () => cancelAnimationFrame(requestRef);
+  }, [onGesture, onMove, onStatus, debugMode]);
 
   return (
     <>
@@ -831,34 +771,36 @@ const PasswordGate = ({ onUnlock }: { onUnlock: (urls: string[]) => void }) => {
 
 // --- App Entry ---
 export default function GrandTreeApp() {
-  // 只用来显示按钮文字；真正的散开程度在 control.spreadTarget
-  const [formed, setFormed] = useState(false);
+  const [sceneState, setSceneState] = useState<'CHAOS' | 'FORMED'>('CHAOS');
+  const [rotationSpeed, setRotationSpeed] = useState(0);
   const [aiStatus, setAiStatus] = useState("INITIALIZING...");
   const [debugMode, setDebugMode] = useState(false);
   const [photos, setPhotos] = useState<string[] | null>(null);
   // Keyboard fallback: hold ← / → to turn the tree (works without a camera).
+  const [keySpeed, setKeySpeed] = useState(0);
   useEffect(() => {
     const down = (e: KeyboardEvent) => {
-      if (e.key === 'ArrowLeft') control.rotKey = -1.5;
-      if (e.key === 'ArrowRight') control.rotKey = 1.5;
+      if (e.key === 'ArrowLeft') setKeySpeed(-1.5);
+      if (e.key === 'ArrowRight') setKeySpeed(1.5);
     };
     const up = (e: KeyboardEvent) => {
-      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') control.rotKey = 0;
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') setKeySpeed(0);
     };
     window.addEventListener('keydown', down);
     window.addEventListener('keyup', up);
     return () => { window.removeEventListener('keydown', down); window.removeEventListener('keyup', up); };
   }, []);
+  const totalSpeed = rotationSpeed + keySpeed;
 
   return (
     <div style={{ width: '100vw', height: '100vh', backgroundColor: '#05040f', position: 'relative', overflow: 'hidden' }}>
       <div style={{ width: '100%', height: '100%', position: 'absolute', top: 0, left: 0, zIndex: 1 }}>
         <Canvas dpr={[1, 2]} gl={{ toneMapping: THREE.ReinhardToneMapping }} shadows>
-            <Experience photos={photos} />
+            <Experience sceneState={sceneState} rotationSpeed={totalSpeed} photos={photos} />
         </Canvas>
       </div>
-      {photos && <GestureController onFormedChange={setFormed} onStatus={setAiStatus} debugMode={debugMode} />}
-      {!photos && <PasswordGate onUnlock={(urls) => { setPhotos(urls); control.spreadTarget = 0; setFormed(true); }} />}
+      {photos && <GestureController onGesture={setSceneState} onMove={setRotationSpeed} onStatus={setAiStatus} debugMode={debugMode} />}
+      {!photos && <PasswordGate onUnlock={(urls) => { setPhotos(urls); setSceneState('FORMED'); }} />}
 
       {/* UI - Stats */}
       <div style={{ position: 'absolute', bottom: '30px', left: '40px', color: '#888', zIndex: 10, fontFamily: 'sans-serif', userSelect: 'none' }}>
@@ -881,8 +823,8 @@ export default function GrandTreeApp() {
         <button onClick={() => setDebugMode(!debugMode)} style={{ padding: '12px 15px', backgroundColor: debugMode ? '#F7D9A8' : 'rgba(20,10,30,0.45)', border: '1px solid #F7D9A8', color: debugMode ? '#2a1638' : '#F7D9A8', borderRadius: '999px', fontFamily: 'sans-serif', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer', backdropFilter: 'blur(4px)' }}>
            {debugMode ? 'HIDE DEBUG' : '🛠 DEBUG'}
         </button>
-        <button onClick={() => { control.spreadTarget = formed ? 1 : 0; setFormed(!formed); }} style={{ padding: '12px 30px', backgroundColor: 'rgba(20,10,30,0.45)', border: '1px solid rgba(255, 183, 208, 0.6)', color: '#FFE3EE', borderRadius: '999px', boxShadow: '0 0 18px rgba(255,150,200,0.25)', fontFamily: 'serif', fontSize: '14px', fontWeight: 'bold', letterSpacing: '3px', textTransform: 'uppercase', cursor: 'pointer', backdropFilter: 'blur(4px)' }}>
-           {formed ? 'Disperse' : 'Assemble Tree'}
+        <button onClick={() => setSceneState(s => s === 'CHAOS' ? 'FORMED' : 'CHAOS')} style={{ padding: '12px 30px', backgroundColor: 'rgba(20,10,30,0.45)', border: '1px solid rgba(255, 183, 208, 0.6)', color: '#FFE3EE', borderRadius: '999px', boxShadow: '0 0 18px rgba(255,150,200,0.25)', fontFamily: 'serif', fontSize: '14px', fontWeight: 'bold', letterSpacing: '3px', textTransform: 'uppercase', cursor: 'pointer', backdropFilter: 'blur(4px)' }}>
+           {sceneState === 'CHAOS' ? 'Assemble Tree' : 'Disperse'}
         </button>
       </div>
 
