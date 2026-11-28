@@ -15,13 +15,32 @@ import { MathUtils } from 'three';
 import * as random from 'maath/random';
 import { GestureRecognizer, FilesetResolver, DrawingUtils } from "@mediapipe/tasks-vision";
 
-// --- 动态生成照片列表 (top.jpg + 1.jpg 到 31.jpg) ---
-const TOTAL_NUMBERED_PHOTOS = 31;
-// 修改：将 top.jpg 加入到数组开头
-const bodyPhotoPaths = [
-  `${import.meta.env.BASE_URL}photos/top.jpg`,
-  ...Array.from({ length: TOTAL_NUMBERED_PHOTOS }, (_, i) => `${import.meta.env.BASE_URL}photos/${i + 1}.jpg`)
-];
+// --- 加密照片：输入密码后在浏览器里解开 (对应 scripts/encrypt-photos.mjs) ---
+const PHOTO_DIR = `${import.meta.env.BASE_URL}photos-enc/`;
+const b64ToBytes = (b: string) => Uint8Array.from(atob(b), c => c.charCodeAt(0));
+type PhotoManifest = { v: number; build: string; count: number; iter: number; salt: string; check: string };
+
+// 密码不对时抛出 'WRONG_PASSWORD'；成功则返回解密后的照片 blob 网址
+async function unlockPhotos(password: string, onProgress: (done: number, total: number) => void): Promise<string[]> {
+  const manifest: PhotoManifest = await fetch(`${PHOTO_DIR}manifest.json?t=${Date.now()}`, { cache: 'no-store' }).then(r => r.json());
+  const subtle = window.crypto.subtle;
+  const baseKey = await subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']);
+  const key = await subtle.deriveKey(
+    { name: 'PBKDF2', salt: b64ToBytes(manifest.salt), iterations: manifest.iter, hash: 'SHA-256' },
+    baseKey, { name: 'AES-GCM', length: 256 }, false, ['decrypt']
+  );
+  const open = (sealed: Uint8Array) => subtle.decrypt({ name: 'AES-GCM', iv: sealed.slice(0, 12) }, key, sealed.slice(12));
+  try { await open(b64ToBytes(manifest.check)); } catch { throw new Error('WRONG_PASSWORD'); }
+  let done = 0;
+  onProgress(0, manifest.count);
+  return Promise.all(Array.from({ length: manifest.count }, async (_, i) => {
+    const res = await fetch(`${PHOTO_DIR}${i}.bin?v=${manifest.build}`);
+    const sealed = new Uint8Array((await res.arrayBuffer()) as ArrayBuffer);
+    const plain = await open(sealed);
+    onProgress(++done, manifest.count);
+    return URL.createObjectURL(new Blob([plain], { type: 'image/jpeg' }));
+  }));
+}
 
 // --- 视觉配置 ---
 const CONFIG = {
@@ -51,10 +70,6 @@ const CONFIG = {
     lights: 400       // 彩灯数量
   },
   tree: { height: 22, radius: 9 }, // 树体尺寸
-  photos: {
-    // top 属性不再需要，因为已经移入 body
-    body: bodyPhotoPaths
-  }
 };
 
 // --- Shader Material (Foliage) ---
@@ -152,8 +167,8 @@ const Foliage = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
 };
 
 // --- Component: Photo Ornaments (Double-Sided Polaroid) ---
-const PhotoOrnaments = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
-  const textures = useTexture(CONFIG.photos.body);
+const PhotoOrnaments = ({ state, photos }: { state: 'CHAOS' | 'FORMED', photos: string[] }) => {
+  const textures = useTexture(photos);
   const count = CONFIG.counts.ornaments;
   const groupRef = useRef<THREE.Group>(null);
 
@@ -558,7 +573,7 @@ const ShootingStar = () => {
 };
 
 // --- Main Scene Experience ---
-const Experience = ({ sceneState, rotationSpeed }: { sceneState: 'CHAOS' | 'FORMED', rotationSpeed: number }) => {
+const Experience = ({ sceneState, rotationSpeed, photos }: { sceneState: 'CHAOS' | 'FORMED', rotationSpeed: number, photos: string[] | null }) => {
   const controlsRef = useRef<any>(null);
   // rotationSpeed is in radians per second. Rotate the tree group directly:
   // OrbitControls' damping was swallowing most of setAzimuthalAngle's change.
@@ -593,7 +608,7 @@ const Experience = ({ sceneState, rotationSpeed }: { sceneState: 'CHAOS' | 'FORM
       <group ref={treeRef} position={[0, -6, 0]}>
         <Foliage state={sceneState} />
         <Suspense fallback={null}>
-           <PhotoOrnaments state={sceneState} />
+           {photos && <PhotoOrnaments state={sceneState} photos={photos} />}
            <ChristmasElements state={sceneState} />
            <FairyLights state={sceneState} />
            <TopStar state={sceneState} />
@@ -718,12 +733,49 @@ const GestureController = ({ onGesture, onMove, onStatus, debugMode }: any) => {
   );
 };
 
+// --- Password Gate: 朋友打开先输入密码 ---
+const PasswordGate = ({ onUnlock }: { onUnlock: (urls: string[]) => void }) => {
+  const [pw, setPw] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState('');
+  const submit = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!pw || busy) return;
+    setBusy(true); setMsg('解锁中…');
+    try {
+      const urls = await unlockPhotos(pw, (d, t) => setMsg(`正在打开照片 ${d} / ${t}`));
+      onUnlock(urls);
+    } catch (err: any) {
+      setMsg(err?.message === 'WRONG_PASSWORD' ? '密码不对，再试一次 · Wrong password' : '照片载入失败，请重新整理页面');
+      setBusy(false);
+    }
+  };
+  const pink = '#FFD1E3';
+  return (
+    <div style={{ position: 'absolute', inset: 0, zIndex: 50, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', background: 'radial-gradient(ellipse at center, rgba(40,20,60,0.35), rgba(5,4,15,0.75))' }}>
+      <form onSubmit={submit} style={{ width: '100%', maxWidth: '340px', textAlign: 'center', padding: '32px 26px', borderRadius: '24px', background: 'rgba(30,18,48,0.55)', border: '1px solid rgba(255,183,208,0.35)', boxShadow: '0 0 40px rgba(255,150,200,0.18)', backdropFilter: 'blur(10px)', WebkitBackdropFilter: 'blur(10px)', fontFamily: 'sans-serif', color: '#FFE9F1' }}>
+        <div style={{ fontSize: '34px', marginBottom: '6px' }}>🎄</div>
+        <div style={{ fontFamily: 'Georgia, serif', fontStyle: 'italic', fontSize: '22px', color: '#F7D9A8', marginBottom: '4px' }}>Merry Christmas</div>
+        <div style={{ fontSize: '12px', letterSpacing: '1px', opacity: 0.7, marginBottom: '22px' }}>输入密码打开圣诞树 · Enter password</div>
+        <input type="password" value={pw} onChange={e => setPw(e.target.value)} autoFocus disabled={busy} placeholder="密码 / Password"
+          style={{ width: '100%', boxSizing: 'border-box', padding: '12px 16px', borderRadius: '999px', border: `1px solid ${pink}66`, background: 'rgba(255,255,255,0.08)', color: '#fff', fontSize: '16px', outline: 'none', textAlign: 'center' }} />
+        <button type="submit" disabled={busy || !pw}
+          style={{ marginTop: '14px', width: '100%', padding: '12px', borderRadius: '999px', border: 'none', cursor: busy ? 'default' : 'pointer', fontSize: '14px', letterSpacing: '3px', fontWeight: 'bold', color: '#3a1838', background: 'linear-gradient(90deg, #FFC2D6, #F7D9A8)', opacity: busy || !pw ? 0.6 : 1 }}>
+          {busy ? '…' : 'OPEN'}
+        </button>
+        <div style={{ minHeight: '18px', marginTop: '12px', fontSize: '12px', color: msg.includes('不对') || msg.includes('失败') ? '#FF9BB3' : 'rgba(255,233,241,0.7)' }}>{msg}</div>
+      </form>
+    </div>
+  );
+};
+
 // --- App Entry ---
 export default function GrandTreeApp() {
   const [sceneState, setSceneState] = useState<'CHAOS' | 'FORMED'>('CHAOS');
   const [rotationSpeed, setRotationSpeed] = useState(0);
   const [aiStatus, setAiStatus] = useState("INITIALIZING...");
   const [debugMode, setDebugMode] = useState(false);
+  const [photos, setPhotos] = useState<string[] | null>(null);
   // Keyboard fallback: hold ← / → to turn the tree (works without a camera).
   const [keySpeed, setKeySpeed] = useState(0);
   useEffect(() => {
@@ -744,10 +796,11 @@ export default function GrandTreeApp() {
     <div style={{ width: '100vw', height: '100vh', backgroundColor: '#05040f', position: 'relative', overflow: 'hidden' }}>
       <div style={{ width: '100%', height: '100%', position: 'absolute', top: 0, left: 0, zIndex: 1 }}>
         <Canvas dpr={[1, 2]} gl={{ toneMapping: THREE.ReinhardToneMapping }} shadows>
-            <Experience sceneState={sceneState} rotationSpeed={totalSpeed} />
+            <Experience sceneState={sceneState} rotationSpeed={totalSpeed} photos={photos} />
         </Canvas>
       </div>
-      <GestureController onGesture={setSceneState} onMove={setRotationSpeed} onStatus={setAiStatus} debugMode={debugMode} />
+      {photos && <GestureController onGesture={setSceneState} onMove={setRotationSpeed} onStatus={setAiStatus} debugMode={debugMode} />}
+      {!photos && <PasswordGate onUnlock={(urls) => { setPhotos(urls); setSceneState('FORMED'); }} />}
 
       {/* UI - Stats */}
       <div style={{ position: 'absolute', bottom: '30px', left: '40px', color: '#888', zIndex: 10, fontFamily: 'sans-serif', userSelect: 'none' }}>
