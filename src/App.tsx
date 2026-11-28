@@ -6,7 +6,6 @@ import {
   PerspectiveCamera,
   shaderMaterial,
   Float,
-  Stars,
   Sparkles,
   useTexture
 } from '@react-three/drei';
@@ -26,20 +25,24 @@ const bodyPhotoPaths = [
 
 // --- 视觉配置 ---
 const CONFIG = {
+  // 梦幻甜系配色：还是红绿金白，但换成柔和的奶油、蜜桃、玫瑰、薄荷、薰衣草
   colors: {
-    emerald: '#004225', // 纯正祖母绿
-    gold: '#FFD700',
-    silver: '#ECEFF1',
-    red: '#D32F2F',
-    green: '#2E7D32',
-    white: '#FFFFFF',   // 纯白色
-    warmLight: '#FFD54F',
-    lights: ['#FF0000', '#00FF00', '#0000FF', '#FFFF00'], // 彩灯
-    // 拍立得边框颜色池 (复古柔和色系)
-    borders: ['#FFFAF0', '#F0E68C', '#E6E6FA', '#FFB6C1', '#98FB98', '#87CEFA', '#FFDAB9'],
-    // 圣诞元素颜色
-    giftColors: ['#D32F2F', '#FFD700', '#1976D2', '#2E7D32'],
-    candyColors: ['#FF0000', '#FFFFFF']
+    emerald: '#2F7F68',
+    // 树叶：几种深浅不同的绿，再撒一点粉色和香槟色的"霜光"
+    foliage: ['#1F5C4A', '#2D7F68', '#4E9E84', '#7CC7AA', '#A6E3C9'],
+    foliageSparkle: ['#FFB7D0', '#FFE2A8', '#E6D6FF'],
+    gold: '#F7D9A8',      // 香槟金
+    silver: '#FFE6F0',    // 粉白闪光
+    red: '#D9577A',       // 覆盆子红
+    white: '#FFF5EC',     // 奶油白
+    warmLight: '#FFC9A8', // 蜜桃暖光
+    // 彩灯：粉、蜜桃、香槟、薰衣草、薄荷、暖白
+    lights: ['#FF8FB8', '#FFB37A', '#FFD37A', '#B49CFF', '#7FE0C0', '#FFF1D6'],
+    // 拍立得边框：奶油、樱花粉、薰衣草、薄荷、蜜桃、香草
+    borders: ['#FFF8F0', '#FCE4EC', '#EDE3FF', '#E3F6EE', '#FFEBD9', '#FFF4D6'],
+    // 礼物和圣诞球：玫瑰、覆盆子、香槟、薄荷、薰衣草、珍珠
+    giftColors: ['#E88AA6', '#C94F6D', '#E8C690', '#8CCFB5', '#B8A2E3', '#F5EDE4'],
+    candyColors: ['#D9577A', '#FFF5EC']
   },
   counts: {
     foliage: 15000,
@@ -56,28 +59,34 @@ const CONFIG = {
 
 // --- Shader Material (Foliage) ---
 const FoliageMaterial = shaderMaterial(
-  { uTime: 0, uColor: new THREE.Color(CONFIG.colors.emerald), uProgress: 0 },
+  { uTime: 0, uProgress: 0 },
   `uniform float uTime; uniform float uProgress; attribute vec3 aTargetPos; attribute float aRandom;
-  varying vec2 vUv; varying float vMix;
+  attribute vec3 aColor; attribute float aSparkle;
+  varying vec3 vColor; varying float vMix; varying float vTwinkle; varying float vSparkle;
   float cubicInOut(float t) { return t < 0.5 ? 4.0 * t * t * t : 0.5 * pow(2.0 * t - 2.0, 3.0) + 1.0; }
   void main() {
-    vUv = uv;
     vec3 noise = vec3(sin(uTime * 1.5 + position.x), cos(uTime + position.y), sin(uTime * 1.5 + position.z)) * 0.15;
     float t = cubicInOut(uProgress);
     vec3 finalPos = mix(position, aTargetPos + noise, t);
     vec4 mvPosition = modelViewMatrix * vec4(finalPos, 1.0);
-    gl_PointSize = (60.0 * (1.0 + aRandom)) / -mvPosition.z;
+    vTwinkle = 0.55 + 0.45 * sin(uTime * (1.5 + aRandom * 2.5) + aRandom * 40.0);
+    gl_PointSize = (70.0 * (1.0 + aRandom) * (1.0 + aSparkle * 0.6 * vTwinkle)) / -mvPosition.z;
     gl_Position = projectionMatrix * mvPosition;
-    vMix = t;
+    vMix = t; vColor = aColor; vSparkle = aSparkle;
   }`,
-  `uniform vec3 uColor; varying float vMix;
+  `varying vec3 vColor; varying float vMix; varying float vTwinkle; varying float vSparkle;
   void main() {
     float r = distance(gl_PointCoord, vec2(0.5)); if (r > 0.5) discard;
-    vec3 finalColor = mix(uColor * 0.3, uColor * 1.2, vMix);
-    gl_FragColor = vec4(finalColor, 1.0);
+    float soft = smoothstep(0.5, 0.05, r);           // 柔边，像一颗颗小光点
+    float glow = mix(0.5, 1.15, vMix);
+    float spark = mix(1.0, 0.6 + vTwinkle * 1.2, vSparkle);
+    gl_FragColor = vec4(vColor * glow * spark, soft);
   }`
 );
 extend({ FoliageMaterial });
+
+// 帧率掉的时候 delta 很大，直接用 delta*k 会冲过头（星星会变巨大）。这个写法永远在 0~1 之间。
+const ease = (k: number, delta: number) => 1 - Math.exp(-k * Math.min(delta, 0.1));
 
 // --- Helper: Tree Shape ---
 const getTreePosition = () => {
@@ -91,17 +100,34 @@ const getTreePosition = () => {
 // --- Component: Foliage ---
 const Foliage = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
   const materialRef = useRef<any>(null);
-  const { positions, targetPositions, randoms } = useMemo(() => {
+  const { positions, targetPositions, randoms, colors, sparkles } = useMemo(() => {
     const count = CONFIG.counts.foliage;
     const positions = new Float32Array(count * 3); const targetPositions = new Float32Array(count * 3); const randoms = new Float32Array(count);
+    const colors = new Float32Array(count * 3); const sparkles = new Float32Array(count);
+    const greens = CONFIG.colors.foliage.map(c => new THREE.Color(c));
+    const frost = CONFIG.colors.foliageSparkle.map(c => new THREE.Color(c));
+    const c = new THREE.Color();
     const spherePoints = random.inSphere(new Float32Array(count * 3), { radius: 25 }) as Float32Array;
     for (let i = 0; i < count; i++) {
       positions[i*3] = spherePoints[i*3]; positions[i*3+1] = spherePoints[i*3+1]; positions[i*3+2] = spherePoints[i*3+2];
       const [tx, ty, tz] = getTreePosition();
       targetPositions[i*3] = tx; targetPositions[i*3+1] = ty; targetPositions[i*3+2] = tz;
       randoms[i] = Math.random();
+      // 越靠外、越靠上越亮，颜色自然渐变而不是一整片同色
+      const h = (ty + CONFIG.tree.height / 2) / CONFIG.tree.height;
+      const outer = Math.hypot(tx, tz) / (CONFIG.tree.radius * (1 - h) + 0.001);
+      const isSparkle = Math.random() < 0.06;
+      if (isSparkle) {
+        c.copy(frost[Math.floor(Math.random() * frost.length)]);
+      } else {
+        const k = Math.min(greens.length - 1, Math.max(0, outer * 2.2 + h * 1.6 + (Math.random() - 0.5) * 1.8));
+        const i0 = Math.floor(k), i1 = Math.min(greens.length - 1, i0 + 1);
+        c.copy(greens[i0]).lerp(greens[i1], k - i0);
+      }
+      colors[i*3] = c.r; colors[i*3+1] = c.g; colors[i*3+2] = c.b;
+      sparkles[i] = isSparkle ? 1 : 0;
     }
-    return { positions, targetPositions, randoms };
+    return { positions, targetPositions, randoms, colors, sparkles };
   }, []);
   useFrame((rootState, delta) => {
     if (materialRef.current) {
@@ -116,6 +142,8 @@ const Foliage = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
         <bufferAttribute attach="attributes-position" args={[positions, 3]} />
         <bufferAttribute attach="attributes-aTargetPos" args={[targetPositions, 3]} />
         <bufferAttribute attach="attributes-aRandom" args={[randoms, 1]} />
+        <bufferAttribute attach="attributes-aColor" args={[colors, 3]} />
+        <bufferAttribute attach="attributes-aSparkle" args={[sparkles, 1]} />
       </bufferGeometry>
       {/* @ts-ignore */}
       <foliageMaterial ref={materialRef} transparent depthWrite={false} blending={THREE.AdditiveBlending} />
@@ -175,7 +203,7 @@ const PhotoOrnaments = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
       const objData = data[i];
       const target = isFormed ? objData.targetPos : objData.chaosPos;
 
-      objData.currentPos.lerp(target, delta * (isFormed ? 0.8 * objData.weight : 0.5));
+      objData.currentPos.lerp(target, ease(isFormed ? 0.8 * objData.weight : 0.5, delta));
       group.position.copy(objData.currentPos);
 
       if (isFormed) {
@@ -271,7 +299,7 @@ const ChristmasElements = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
       const mesh = child as THREE.Mesh;
       const objData = data[i];
       const target = isFormed ? objData.targetPos : objData.chaosPos;
-      objData.currentPos.lerp(target, delta * 1.5);
+      objData.currentPos.lerp(target, ease(1.5, delta));
       mesh.position.copy(objData.currentPos);
       mesh.rotation.x += delta * objData.rotationSpeed.x; mesh.rotation.y += delta * objData.rotationSpeed.y; mesh.rotation.z += delta * objData.rotationSpeed.z;
     });
@@ -282,7 +310,7 @@ const ChristmasElements = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
       {data.map((obj, i) => {
         let geometry; if (obj.type === 0) geometry = boxGeometry; else if (obj.type === 1) geometry = sphereGeometry; else geometry = caneGeometry;
         return ( <mesh key={i} scale={[obj.scale, obj.scale, obj.scale]} geometry={geometry} rotation={obj.chaosRotation}>
-          <meshStandardMaterial color={obj.color} roughness={0.3} metalness={0.4} emissive={obj.color} emissiveIntensity={0.2} />
+          <meshStandardMaterial color={obj.color} roughness={0.35} metalness={0.25} emissive={obj.color} emissiveIntensity={0.3} />
         </mesh> )})}
     </group>
   );
@@ -313,11 +341,11 @@ const FairyLights = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
     groupRef.current.children.forEach((child, i) => {
       const objData = data[i];
       const target = isFormed ? objData.targetPos : objData.chaosPos;
-      objData.currentPos.lerp(target, delta * 2.0);
+      objData.currentPos.lerp(target, ease(2.0, delta));
       const mesh = child as THREE.Mesh;
       mesh.position.copy(objData.currentPos);
       const intensity = (Math.sin(time * objData.speed + objData.timeOffset) + 1) / 2;
-      if (mesh.material) { (mesh.material as THREE.MeshStandardMaterial).emissiveIntensity = isFormed ? 3 + intensity * 4 : 0; }
+      if (mesh.material) { (mesh.material as THREE.MeshStandardMaterial).emissiveIntensity = isFormed ? 1.6 + intensity * 2.6 : 0.4 + intensity * 0.6; }
     });
   });
 
@@ -355,18 +383,18 @@ const TopStar = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
 
   // 纯金材质
   const goldMaterial = useMemo(() => new THREE.MeshStandardMaterial({
-    color: CONFIG.colors.gold,
-    emissive: CONFIG.colors.gold,
-    emissiveIntensity: 1.5, // 适中亮度，既发光又有质感
-    roughness: 0.1,
-    metalness: 1.0,
+    color: '#FFE0B0',
+    emissive: '#FFC49A', // 玫瑰香槟金
+    emissiveIntensity: 1.3,
+    roughness: 0.2,
+    metalness: 0.8,
   }), []);
 
   useFrame((_, delta) => {
     if (groupRef.current) {
       groupRef.current.rotation.y += delta * 0.5;
       const targetScale = state === 'FORMED' ? 1 : 0;
-      groupRef.current.scale.lerp(new THREE.Vector3(targetScale, targetScale, targetScale), delta * 3);
+      groupRef.current.scale.lerp(new THREE.Vector3(targetScale, targetScale, targetScale), ease(3, delta));
     }
   });
 
@@ -377,6 +405,156 @@ const TopStar = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
       </Float>
     </group>
   );
+};
+
+// --- Dreamy Sky: 深靛蓝到梅紫的渐变夜空 + 粉蓝星云 ---
+const SkyMaterial = shaderMaterial(
+  { uTime: 0 },
+  `varying vec3 vDir;
+  void main() { vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+  `uniform float uTime; varying vec3 vDir;
+  float hash(vec3 p) { p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+  float noise(vec3 x) {
+    vec3 i = floor(x); vec3 f = fract(x); f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(mix(hash(i), hash(i + vec3(1,0,0)), f.x), mix(hash(i + vec3(0,1,0)), hash(i + vec3(1,1,0)), f.x), f.y),
+               mix(mix(hash(i + vec3(0,0,1)), hash(i + vec3(1,0,1)), f.x), mix(hash(i + vec3(0,1,1)), hash(i + vec3(1,1,1)), f.x), f.y), f.z);
+  }
+  float fbm(vec3 p) { float v = 0.0, a = 0.5; for (int i = 0; i < 5; i++) { v += a * noise(p); p *= 2.03; a *= 0.5; } return v; }
+  void main() {
+    vec3 d = normalize(vDir);
+    float h = d.y;
+    vec3 low = vec3(0.16, 0.06, 0.18);   // 地平线：梅子紫
+    vec3 mid = vec3(0.07, 0.04, 0.16);   // 中段：紫罗兰夜
+    vec3 top = vec3(0.015, 0.02, 0.07);  // 天顶：深靛蓝
+    vec3 col = mix(low, mid, smoothstep(-0.35, 0.15, h));
+    col = mix(col, top, smoothstep(0.15, 0.85, h));
+    float n1 = fbm(d * 2.2 + vec3(0.0, uTime * 0.006, 0.0));
+    float n2 = fbm(d * 4.5 - vec3(uTime * 0.004, 0.0, 0.0) + 7.0);
+    col += vec3(0.50, 0.18, 0.40) * smoothstep(0.48, 0.85, n1) * 0.32;  // 粉色星云
+    col += vec3(0.14, 0.22, 0.52) * smoothstep(0.52, 0.90, n2) * 0.28;  // 蓝色星云
+    col += vec3(0.30, 0.22, 0.45) * pow(max(0.0, 1.0 - abs(h + 0.05) * 2.2), 3.0) * 0.18; // 地平线柔光
+    gl_FragColor = vec4(pow(col, vec3(2.2)), 1.0); // 上面用 sRGB 调色，这里转成线性
+  }`
+);
+extend({ SkyMaterial });
+
+const DreamySky = () => {
+  const ref = useRef<any>(null);
+  useFrame((s) => { if (ref.current) ref.current.uTime = s.clock.elapsedTime; });
+  return (
+    <mesh renderOrder={-10}>
+      <sphereGeometry args={[400, 48, 32]} />
+      {/* @ts-ignore */}
+      <skyMaterial ref={ref} side={THREE.BackSide} depthWrite={false} />
+    </mesh>
+  );
+};
+
+// --- Twinkling Stars: 彩色、会闪烁、柔光的星星 ---
+const StarMaterial = shaderMaterial(
+  { uTime: 0, uPixelRatio: 1 },
+  `uniform float uTime; uniform float uPixelRatio;
+  attribute float aSize; attribute float aPhase; attribute vec3 aColor;
+  varying vec3 vColor; varying float vTw;
+  void main() {
+    vTw = 0.55 + 0.45 * sin(uTime * (0.6 + fract(aPhase * 7.3) * 2.2) + aPhase * 6.2831);
+    vColor = aColor;
+    vec4 mv = modelViewMatrix * vec4(position, 1.0);
+    gl_PointSize = aSize * (0.75 + 0.5 * vTw) * uPixelRatio;
+    gl_Position = projectionMatrix * mv;
+  }`,
+  `varying vec3 vColor; varying float vTw;
+  void main() {
+    float d = length(gl_PointCoord - 0.5);
+    float core = smoothstep(0.18, 0.0, d);
+    float halo = pow(smoothstep(0.5, 0.0, d), 3.0) * 0.6;
+    float a = (core + halo) * (0.35 + 0.65 * vTw);
+    gl_FragColor = vec4(vColor * a * 1.6, a);
+  }`
+);
+extend({ StarMaterial });
+
+const TwinkleStars = ({ count = 3500 }: { count?: number }) => {
+  const ref = useRef<any>(null);
+  const { positions, colors, sizes, phases } = useMemo(() => {
+    const palette = ['#FFFFFF', '#FFFFFF', '#D6E4FF', '#FFD6EA', '#FFEBC2', '#E6DAFF'].map(c => new THREE.Color(c));
+    const positions = new Float32Array(count * 3), colors = new Float32Array(count * 3);
+    const sizes = new Float32Array(count), phases = new Float32Array(count);
+    for (let i = 0; i < count; i++) {
+      const u = Math.random() * 2 - 1, th = Math.random() * Math.PI * 2;
+      const y = Math.pow(Math.abs(u), 0.8) * Math.sign(u) * 0.9 + 0.1; // 上半天空多一点
+      const r = Math.sqrt(Math.max(0, 1 - y * y)), R = 250 + Math.random() * 100;
+      positions[i*3] = Math.cos(th) * r * R; positions[i*3+1] = y * R; positions[i*3+2] = Math.sin(th) * r * R;
+      const c = palette[Math.floor(Math.random() * palette.length)];
+      colors[i*3] = c.r; colors[i*3+1] = c.g; colors[i*3+2] = c.b;
+      const big = Math.random() < 0.04;
+      sizes[i] = big ? 7 + Math.random() * 6 : 1.5 + Math.random() * 3.5;
+      phases[i] = Math.random();
+    }
+    return { positions, colors, sizes, phases };
+  }, [count]);
+  useFrame((s) => {
+    if (ref.current) { ref.current.uTime = s.clock.elapsedTime; ref.current.uPixelRatio = s.gl.getPixelRatio(); }
+  });
+  return (
+    <points renderOrder={-9}>
+      <bufferGeometry>
+        <bufferAttribute attach="attributes-position" args={[positions, 3]} />
+        <bufferAttribute attach="attributes-aColor" args={[colors, 3]} />
+        <bufferAttribute attach="attributes-aSize" args={[sizes, 1]} />
+        <bufferAttribute attach="attributes-aPhase" args={[phases, 1]} />
+      </bufferGeometry>
+      {/* @ts-ignore */}
+      <starMaterial ref={ref} transparent depthWrite={false} blending={THREE.AdditiveBlending} />
+    </points>
+  );
+};
+
+// --- Shooting Star: 每隔几秒划过一颗流星 ---
+const ShootingStar = () => {
+  const SEG = 24;
+  const geo = useMemo(() => {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(SEG * 3), 3));
+    const col = new Float32Array(SEG * 4);
+    for (let i = 0; i < SEG; i++) {
+      const t = i / (SEG - 1); // 0 = 头, 1 = 尾
+      col[i*4] = 1.6; col[i*4+1] = 1.4 - t * 0.5; col[i*4+2] = 1.6 - t * 0.2; col[i*4+3] = Math.pow(1 - t, 1.8);
+    }
+    g.setAttribute('color', new THREE.BufferAttribute(col, 4));
+    return g;
+  }, []);
+  const mat = useMemo(() => new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, toneMapped: false }), []);
+  const line = useMemo(() => new THREE.Line(geo, mat), [geo, mat]);
+  const st = useRef({ active: false, t: 0, next: 2 + Math.random() * 3, start: new THREE.Vector3(), dir: new THREE.Vector3(), dur: 1.2 });
+  useFrame((_, delta) => {
+    const s = st.current;
+    if (!s.active) {
+      s.next -= delta; line.visible = false;
+      if (s.next <= 0) {
+        const th = Math.random() * Math.PI * 2;
+        s.start.set(Math.cos(th) * 180, 70 + Math.random() * 80, Math.sin(th) * 180);
+        const side = new THREE.Vector3(-Math.sin(th), 0, Math.cos(th)).multiplyScalar(Math.random() < 0.5 ? 1 : -1);
+        s.dir.copy(side).multiplyScalar(1).add(new THREE.Vector3(0, -0.45 - Math.random() * 0.3, 0)).normalize();
+        s.active = true; s.t = 0; s.dur = 0.9 + Math.random() * 0.8;
+      }
+      return;
+    }
+    s.t += delta;
+    const p = s.t / s.dur;
+    if (p >= 1) { s.active = false; s.next = 4 + Math.random() * 6; line.visible = false; return; }
+    line.visible = true;
+    const travel = 160, tail = 28 * Math.sin(Math.PI * Math.min(1, p * 1.2));
+    const head = s.start.clone().addScaledVector(s.dir, travel * p);
+    const arr = geo.attributes.position.array as Float32Array;
+    for (let i = 0; i < SEG; i++) {
+      const q = head.clone().addScaledVector(s.dir, -tail * (i / (SEG - 1)));
+      arr[i*3] = q.x; arr[i*3+1] = q.y; arr[i*3+2] = q.z;
+    }
+    geo.attributes.position.needsUpdate = true;
+    mat.opacity = Math.sin(Math.PI * p);
+  });
+  return <primitive object={line} />;
 };
 
 // --- Main Scene Experience ---
@@ -401,14 +579,16 @@ const Experience = ({ sceneState, rotationSpeed }: { sceneState: 'CHAOS' | 'FORM
       <PerspectiveCamera makeDefault position={[0, 8, 60]} fov={45} />
       <OrbitControls ref={controlsRef} enablePan={false} enableZoom={true} minDistance={30} maxDistance={120} autoRotate={rotationSpeed === 0 && sceneState === 'FORMED'} autoRotateSpeed={0.3} maxPolarAngle={Math.PI / 1.7} />
 
-      <color attach="background" args={['#000300']} />
-      <Stars radius={100} depth={50} count={5000} factor={4} saturation={0} fade speed={1} />
-      <Environment preset="night" background={false} />
+      <color attach="background" args={['#05040f']} />
+      <DreamySky />
+      <TwinkleStars />
+      <ShootingStar />
+      <Suspense fallback={null}><Environment preset="night" background={false} /></Suspense>
 
-      <ambientLight intensity={0.4} color="#003311" />
+      <ambientLight intensity={0.5} color="#3a2850" />
       <pointLight position={[30, 30, 30]} intensity={100} color={CONFIG.colors.warmLight} />
-      <pointLight position={[-30, 10, -30]} intensity={50} color={CONFIG.colors.gold} />
-      <pointLight position={[0, -20, 10]} intensity={30} color="#ffffff" />
+      <pointLight position={[-30, 10, -30]} intensity={60} color="#FF9EC4" />
+      <pointLight position={[0, -20, 10]} intensity={30} color="#B8C8FF" />
 
       <group ref={treeRef} position={[0, -6, 0]}>
         <Foliage state={sceneState} />
@@ -418,12 +598,13 @@ const Experience = ({ sceneState, rotationSpeed }: { sceneState: 'CHAOS' | 'FORM
            <FairyLights state={sceneState} />
            <TopStar state={sceneState} />
         </Suspense>
-        <Sparkles count={600} scale={50} size={8} speed={0.4} opacity={0.4} color={CONFIG.colors.silver} />
+        <Sparkles count={500} scale={50} size={7} speed={0.3} opacity={0.5} color={CONFIG.colors.silver} />
+        <Sparkles count={250} scale={40} size={10} speed={0.2} opacity={0.45} color="#FFE2A8" />
       </group>
 
       <EffectComposer>
-        <Bloom luminanceThreshold={0.8} luminanceSmoothing={0.1} intensity={1.5} radius={0.5} mipmapBlur />
-        <Vignette eskil={false} offset={0.1} darkness={1.2} />
+        <Bloom luminanceThreshold={0.65} luminanceSmoothing={0.25} intensity={1.3} radius={0.75} mipmapBlur />
+        <Vignette eskil={false} offset={0.15} darkness={0.85} />
       </EffectComposer>
     </>
   );
@@ -560,7 +741,7 @@ export default function GrandTreeApp() {
   const totalSpeed = rotationSpeed + keySpeed;
 
   return (
-    <div style={{ width: '100vw', height: '100vh', backgroundColor: '#000', position: 'relative', overflow: 'hidden' }}>
+    <div style={{ width: '100vw', height: '100vh', backgroundColor: '#05040f', position: 'relative', overflow: 'hidden' }}>
       <div style={{ width: '100%', height: '100%', position: 'absolute', top: 0, left: 0, zIndex: 1 }}>
         <Canvas dpr={[1, 2]} gl={{ toneMapping: THREE.ReinhardToneMapping }} shadows>
             <Experience sceneState={sceneState} rotationSpeed={totalSpeed} />
@@ -572,13 +753,13 @@ export default function GrandTreeApp() {
       <div style={{ position: 'absolute', bottom: '30px', left: '40px', color: '#888', zIndex: 10, fontFamily: 'sans-serif', userSelect: 'none' }}>
         <div style={{ marginBottom: '15px' }}>
           <p style={{ fontSize: '10px', letterSpacing: '2px', textTransform: 'uppercase', marginBottom: '4px' }}>Memories</p>
-          <p style={{ fontSize: '24px', color: '#FFD700', fontWeight: 'bold', margin: 0 }}>
+          <p style={{ fontSize: '24px', color: '#F7D9A8', fontWeight: 'bold', margin: 0 }}>
             {CONFIG.counts.ornaments.toLocaleString()} <span style={{ fontSize: '10px', color: '#555', fontWeight: 'normal' }}>POLAROIDS</span>
           </p>
         </div>
         <div>
           <p style={{ fontSize: '10px', letterSpacing: '2px', textTransform: 'uppercase', marginBottom: '4px' }}>Foliage</p>
-          <p style={{ fontSize: '24px', color: '#004225', fontWeight: 'bold', margin: 0 }}>
+          <p style={{ fontSize: '24px', color: '#8FD3B6', fontWeight: 'bold', margin: 0 }}>
             {(CONFIG.counts.foliage / 1000).toFixed(0)}K <span style={{ fontSize: '10px', color: '#555', fontWeight: 'normal' }}>EMERALD NEEDLES</span>
           </p>
         </div>
@@ -586,16 +767,16 @@ export default function GrandTreeApp() {
 
       {/* UI - Buttons */}
       <div style={{ position: 'absolute', bottom: '30px', right: '40px', zIndex: 10, display: 'flex', gap: '10px' }}>
-        <button onClick={() => setDebugMode(!debugMode)} style={{ padding: '12px 15px', backgroundColor: debugMode ? '#FFD700' : 'rgba(0,0,0,0.5)', border: '1px solid #FFD700', color: debugMode ? '#000' : '#FFD700', fontFamily: 'sans-serif', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer', backdropFilter: 'blur(4px)' }}>
+        <button onClick={() => setDebugMode(!debugMode)} style={{ padding: '12px 15px', backgroundColor: debugMode ? '#F7D9A8' : 'rgba(20,10,30,0.45)', border: '1px solid #F7D9A8', color: debugMode ? '#2a1638' : '#F7D9A8', borderRadius: '999px', fontFamily: 'sans-serif', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer', backdropFilter: 'blur(4px)' }}>
            {debugMode ? 'HIDE DEBUG' : '🛠 DEBUG'}
         </button>
-        <button onClick={() => setSceneState(s => s === 'CHAOS' ? 'FORMED' : 'CHAOS')} style={{ padding: '12px 30px', backgroundColor: 'rgba(0,0,0,0.5)', border: '1px solid rgba(255, 215, 0, 0.5)', color: '#FFD700', fontFamily: 'serif', fontSize: '14px', fontWeight: 'bold', letterSpacing: '3px', textTransform: 'uppercase', cursor: 'pointer', backdropFilter: 'blur(4px)' }}>
+        <button onClick={() => setSceneState(s => s === 'CHAOS' ? 'FORMED' : 'CHAOS')} style={{ padding: '12px 30px', backgroundColor: 'rgba(20,10,30,0.45)', border: '1px solid rgba(255, 183, 208, 0.6)', color: '#FFE3EE', borderRadius: '999px', boxShadow: '0 0 18px rgba(255,150,200,0.25)', fontFamily: 'serif', fontSize: '14px', fontWeight: 'bold', letterSpacing: '3px', textTransform: 'uppercase', cursor: 'pointer', backdropFilter: 'blur(4px)' }}>
            {sceneState === 'CHAOS' ? 'Assemble Tree' : 'Disperse'}
         </button>
       </div>
 
       {/* UI - AI Status */}
-      <div style={{ position: 'absolute', top: '20px', left: '50%', transform: 'translateX(-50%)', color: aiStatus.includes('ERROR') ? '#FF0000' : 'rgba(255, 215, 0, 0.4)', fontSize: '10px', letterSpacing: '2px', zIndex: 10, background: 'rgba(0,0,0,0.5)', padding: '4px 8px', borderRadius: '4px' }}>
+      <div style={{ position: 'absolute', top: '20px', left: '50%', transform: 'translateX(-50%)', color: aiStatus.includes('ERROR') ? '#FF0000' : 'rgba(255, 220, 235, 0.5)', fontSize: '10px', letterSpacing: '2px', zIndex: 10, background: 'rgba(0,0,0,0.5)', padding: '4px 8px', borderRadius: '4px' }}>
         {aiStatus}
       </div>
     </div>
