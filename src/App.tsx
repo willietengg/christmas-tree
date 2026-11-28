@@ -20,8 +20,8 @@ import { GestureRecognizer, FilesetResolver, DrawingUtils } from "@mediapipe/tas
 const TOTAL_NUMBERED_PHOTOS = 31;
 // 修改：将 top.jpg 加入到数组开头
 const bodyPhotoPaths = [
-  '/photos/top.jpg',
-  ...Array.from({ length: TOTAL_NUMBERED_PHOTOS }, (_, i) => `/photos/${i + 1}.jpg`)
+  `${import.meta.env.BASE_URL}photos/top.jpg`,
+  ...Array.from({ length: TOTAL_NUMBERED_PHOTOS }, (_, i) => `${import.meta.env.BASE_URL}photos/${i + 1}.jpg`)
 ];
 
 // --- 视觉配置 ---
@@ -382,11 +382,18 @@ const TopStar = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
 // --- Main Scene Experience ---
 const Experience = ({ sceneState, rotationSpeed }: { sceneState: 'CHAOS' | 'FORMED', rotationSpeed: number }) => {
   const controlsRef = useRef<any>(null);
-  useFrame(() => {
-    if (controlsRef.current) {
-      controlsRef.current.setAzimuthalAngle(controlsRef.current.getAzimuthalAngle() + rotationSpeed);
-      controlsRef.current.update();
-    }
+  // rotationSpeed is in radians per second. Rotate the tree group directly:
+  // OrbitControls' damping was swallowing most of setAzimuthalAngle's change.
+  const treeRef = useRef<THREE.Group>(null);
+  const currentSpeed = useRef(0);
+  useFrame((_, delta) => {
+    // Inertia: speed up quickly, slow down gently (the tree coasts after a fast twist).
+    const cur = currentSpeed.current;
+    const reversing = rotationSpeed !== 0 && cur !== 0 && Math.sign(rotationSpeed) !== Math.sign(cur);
+    const speedingUp = !reversing && Math.abs(rotationSpeed) > Math.abs(cur);
+    const lambda = speedingUp ? 8 : reversing ? 4 : 1.5;
+    currentSpeed.current = MathUtils.damp(cur, rotationSpeed, lambda, delta);
+    if (treeRef.current) treeRef.current.rotation.y += currentSpeed.current * delta;
   });
 
   return (
@@ -403,7 +410,7 @@ const Experience = ({ sceneState, rotationSpeed }: { sceneState: 'CHAOS' | 'FORM
       <pointLight position={[-30, 10, -30]} intensity={50} color={CONFIG.colors.gold} />
       <pointLight position={[0, -20, 10]} intensity={30} color="#ffffff" />
 
-      <group position={[0, -6, 0]}>
+      <group ref={treeRef} position={[0, -6, 0]}>
         <Foliage state={sceneState} />
         <Suspense fallback={null}>
            <PhotoOrnaments state={sceneState} />
@@ -431,6 +438,8 @@ const GestureController = ({ onGesture, onMove, onStatus, debugMode }: any) => {
   useEffect(() => {
     let gestureRecognizer: GestureRecognizer;
     let requestRef: number;
+    // For twist speed (how fast the hand is turning)
+    let prevAngle: number | null = null, prevTime = 0, twistVel = 0;
 
     const setup = async () => {
       onStatus("DOWNLOADING AI...");
@@ -483,10 +492,35 @@ const GestureController = ({ onGesture, onMove, onStatus, debugMode }: any) => {
                  if (debugMode) onStatus(`DETECTED: ${name}`);
               }
               if (results.landmarks.length > 0) {
-                const speed = (0.5 - results.landmarks[0][0].x) * 0.15;
-                onMove(Math.abs(speed) > 0.01 ? speed : 0);
+                // Twist the hand like a knob. Angle of wrist (0) -> middle-finger base (9),
+                // measured as the user sees it (mirrored): 0° = upright,
+                // + = clockwise (tree turns right), - = counter-clockwise (tree turns left).
+                // Works with a fist or an open palm.
+                const wrist = results.landmarks[0][0], knuckle = results.landmarks[0][9];
+                const dx = -(knuckle.x - wrist.x);   // mirrored
+                const up = wrist.y - knuckle.y;      // image y points down
+                const angleDeg = Math.atan2(dx, up) * 180 / Math.PI;
+                const DEAD = 15, FULL = 60, MAX_SPEED = 2.5; // degrees, degrees, rad/s
+                const strength = Math.min(1, Math.max(0, (Math.abs(angleDeg) - DEAD) / (FULL - DEAD)));
+                const steady = Math.sign(angleDeg) * strength * MAX_SPEED;
+
+                // Twist faster -> spin faster. Smoothed hand angular velocity (deg/s).
+                const now = performance.now();
+                if (prevAngle !== null && now > prevTime) {
+                  const v = (angleDeg - prevAngle) / ((now - prevTime) / 1000);
+                  twistVel = twistVel * 0.6 + v * 0.4;
+                }
+                prevAngle = angleDeg; prevTime = now;
+                // Only count twisting AWAY from upright, so bringing the hand back doesn't spin it the other way.
+                const outward = Math.sign(twistVel) === Math.sign(angleDeg) && Math.abs(angleDeg) > 5;
+                const FLICK_MIN = 60, FLICK_GAIN = 0.02, FLICK_MAX = 9; // deg/s, (rad/s)/(deg/s), rad/s
+                const flick = outward
+                  ? Math.sign(twistVel) * Math.min(FLICK_MAX, Math.max(0, Math.abs(twistVel) - FLICK_MIN) * FLICK_GAIN)
+                  : 0;
+                onMove(steady + flick);
+                if (debugMode) onStatus(`TWIST ${angleDeg.toFixed(0)}° · SPEED ${twistVel.toFixed(0)}°/s`);
               }
-            } else { onMove(0); if (debugMode) onStatus("AI READY: NO HAND"); }
+            } else { onMove(0); prevAngle = null; twistVel = 0; if (debugMode) onStatus("AI READY: NO HAND"); }
         }
         requestRef = requestAnimationFrame(predictWebcam);
       }
@@ -509,12 +543,27 @@ export default function GrandTreeApp() {
   const [rotationSpeed, setRotationSpeed] = useState(0);
   const [aiStatus, setAiStatus] = useState("INITIALIZING...");
   const [debugMode, setDebugMode] = useState(false);
+  // Keyboard fallback: hold ← / → to turn the tree (works without a camera).
+  const [keySpeed, setKeySpeed] = useState(0);
+  useEffect(() => {
+    const down = (e: KeyboardEvent) => {
+      if (e.key === 'ArrowLeft') setKeySpeed(-1.5);
+      if (e.key === 'ArrowRight') setKeySpeed(1.5);
+    };
+    const up = (e: KeyboardEvent) => {
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') setKeySpeed(0);
+    };
+    window.addEventListener('keydown', down);
+    window.addEventListener('keyup', up);
+    return () => { window.removeEventListener('keydown', down); window.removeEventListener('keyup', up); };
+  }, []);
+  const totalSpeed = rotationSpeed + keySpeed;
 
   return (
     <div style={{ width: '100vw', height: '100vh', backgroundColor: '#000', position: 'relative', overflow: 'hidden' }}>
       <div style={{ width: '100%', height: '100%', position: 'absolute', top: 0, left: 0, zIndex: 1 }}>
         <Canvas dpr={[1, 2]} gl={{ toneMapping: THREE.ReinhardToneMapping }} shadows>
-            <Experience sceneState={sceneState} rotationSpeed={rotationSpeed} />
+            <Experience sceneState={sceneState} rotationSpeed={totalSpeed} />
         </Canvas>
       </div>
       <GestureController onGesture={setSceneState} onMove={setRotationSpeed} onStatus={setAiStatus} debugMode={debugMode} />
