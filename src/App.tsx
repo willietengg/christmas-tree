@@ -14,6 +14,7 @@ import * as THREE from 'three';
 import { MathUtils } from 'three';
 import * as random from 'maath/random';
 import { GestureRecognizer, FilesetResolver, DrawingUtils } from "@mediapipe/tasks-vision";
+import { OpennessFilter } from "./opennessFilter";
 
 // --- 加密照片：输入密码后在浏览器里解开 (对应 scripts/encrypt-photos.mjs) ---
 const PHOTO_DIR = `${import.meta.env.BASE_URL}photos-enc/`;
@@ -661,8 +662,8 @@ const GestureController = ({ onFormedChange, onStatus, debugMode }: { onFormedCh
     let lastVideoTime = -1;
     // 转手腕速度
     let prevAngle: number | null = null, prevTime = 0, twistVel = 0;
-    // 手张开程度（平滑后）
-    let openSmooth: number | null = null;
+    // 手张开程度：经过容错滤波（见 opennessFilter.ts）
+    const openFilter = new OpennessFilter();
     let lastFormed: boolean | null = null;
 
     const setup = async () => {
@@ -738,10 +739,15 @@ const GestureController = ({ onFormedChange, onStatus, debugMode }: { onFormedCh
             const straight = d3(mcp, tip) / Math.max(1e-6, d3(mcp, pip) + d3(pip, dip) + d3(dip, tip));
             sum += clamp01((straight - 0.42) / (0.97 - 0.42));
           }
-          const open = clamp01((sum / 4 - 0.05) / 0.9); // 两头留一点余地：拳头一定是 0，张满一定是 1
-          openSmooth = openSmooth === null ? open : openSmooth + (open - openSmooth) * 0.5;
-          control.spreadTarget = openSmooth;
-          const formed = openSmooth < 0.5;
+          const rawOpen = clamp01((sum / 4 - 0.05) / 0.9);
+          const top = results.gestures?.[0]?.[0];
+          const handSize = Math.hypot((lm[9].x - lm[0].x) * aspect, lm[9].y - lm[0].y);
+          const open = openFilter.update({
+            raw: rawOpen, gesture: top?.categoryName, gestureScore: top?.score,
+            palmX: lm[9].x * aspect, palmY: lm[9].y, handSize, t: performance.now(),
+          });
+          control.spreadTarget = open;
+          const formed = open < 0.5;
           if (formed !== lastFormed) { lastFormed = formed; onFormedChange(formed); }
 
           // ---- 转手腕：手腕(0) → 中指根(9) 的角度，以自己眼睛看的方向为准 ----
@@ -764,10 +770,10 @@ const GestureController = ({ onFormedChange, onStatus, debugMode }: { onFormedCh
           const flick = outward ? Math.sign(twistVel) * Math.min(FLICK_MAX, Math.max(0, Math.abs(twistVel) - FLICK_MIN) * FLICK_GAIN) : 0;
           control.rotHand = steady + flick;
 
-          if (debug) onStatus(`OPEN ${(openSmooth * 100).toFixed(0)}% · TWIST ${angleDeg.toFixed(0)}°`);
+          if (debug) onStatus(`OPEN ${(open * 100).toFixed(0)}% (raw ${(rawOpen * 100).toFixed(0)}%) · ${top?.categoryName ?? '-'}${openFilter.frozen ? ' · HOLD' : ''} · TWIST ${angleDeg.toFixed(0)}°`);
         } else {
           // 手离开镜头：树停在当下的样子，不乱跳
-          control.rotHand = 0; prevAngle = null; twistVel = 0;
+          control.rotHand = 0; prevAngle = null; twistVel = 0; openFilter.handLost();
           if (debug) onStatus("AI READY: NO HAND");
         }
       }
