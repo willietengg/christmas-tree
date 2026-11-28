@@ -727,29 +727,6 @@ const GestureController = ({ onFormedChange, onStatus, debugMode }: { onFormedCh
           const lm = results.landmarks[0];
           const aspect = video.videoWidth / video.videoHeight; // x、y 的比例不同，要校正才不会被转手影响
 
-          // ---- 手张开多少：用 3D 坐标量每根手指"有多直" ----
-          // 直度 = 指根到指尖的直线距离 ÷ 手指三节的总长。伸直 ≈ 1.0，握拳 ≈ 0.4。
-          // 用 3D 是因为手指是往镜头方向弯的，平面画面里看不准；也不受手掌倾斜、离镜头远近影响。
-          const w3 = results.worldLandmarks?.[0];
-          const pts = w3 && w3.length === 21 ? w3 : lm;
-          const d3 = (a: number, b: number) => Math.hypot(pts[a].x - pts[b].x, pts[a].y - pts[b].y, pts[a].z - pts[b].z);
-          const fingers = [[5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16], [17, 18, 19, 20]];
-          let sum = 0;
-          for (const [mcp, pip, dip, tip] of fingers) {
-            const straight = d3(mcp, tip) / Math.max(1e-6, d3(mcp, pip) + d3(pip, dip) + d3(dip, tip));
-            sum += clamp01((straight - 0.42) / (0.97 - 0.42));
-          }
-          const rawOpen = clamp01((sum / 4 - 0.05) / 0.9);
-          const top = results.gestures?.[0]?.[0];
-          const handSize = Math.hypot((lm[9].x - lm[0].x) * aspect, lm[9].y - lm[0].y);
-          const open = openFilter.update({
-            raw: rawOpen, gesture: top?.categoryName, gestureScore: top?.score,
-            palmX: lm[9].x * aspect, palmY: lm[9].y, handSize, t: performance.now(),
-          });
-          control.spreadTarget = open;
-          const formed = open < 0.5;
-          if (formed !== lastFormed) { lastFormed = formed; onFormedChange(formed); }
-
           // ---- 转手腕：手腕(0) → 中指根(9) 的角度，以自己眼睛看的方向为准 ----
           const wrist = lm[0], knuckle = lm[9];
           const dx = -(knuckle.x - wrist.x) * aspect; // 镜像
@@ -770,7 +747,32 @@ const GestureController = ({ onFormedChange, onStatus, debugMode }: { onFormedCh
           const flick = outward ? Math.sign(twistVel) * Math.min(FLICK_MAX, Math.max(0, Math.abs(twistVel) - FLICK_MIN) * FLICK_GAIN) : 0;
           control.rotHand = steady + flick;
 
-          if (debug) onStatus(`OPEN ${(open * 100).toFixed(0)}% (raw ${(rawOpen * 100).toFixed(0)}%) · ${top?.categoryName ?? '-'}${openFilter.frozen ? ' · HOLD' : ''} · TWIST ${angleDeg.toFixed(0)}°`);
+          // ---- 手张开多少：用 3D 坐标量每根手指"有多直" ----
+          // 直度 = 指根到指尖的直线距离 ÷ 手指三节的总长。伸直 ≈ 1.0，握拳 ≈ 0.4。
+          // 用 3D 是因为手指是往镜头方向弯的，平面画面里看不准；也不受手掌倾斜、离镜头远近影响。
+          const w3 = results.worldLandmarks?.[0];
+          const pts = w3 && w3.length === 21 ? w3 : lm;
+          const d3 = (a: number, b: number) => Math.hypot(pts[a].x - pts[b].x, pts[a].y - pts[b].y, pts[a].z - pts[b].z);
+          const fingers = [[5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16], [17, 18, 19, 20]];
+          let sum = 0;
+          for (const [mcp, pip, dip, tip] of fingers) {
+            const straight = d3(mcp, tip) / Math.max(1e-6, d3(mcp, pip) + d3(pip, dip) + d3(dip, tip));
+            sum += clamp01((straight - 0.42) / (0.97 - 0.42));
+          }
+          const rawOpen = clamp01((sum / 4 - 0.05) / 0.9);
+          const top = results.gestures?.[0]?.[0];
+          const handSize = Math.hypot((lm[9].x - lm[0].x) * aspect, lm[9].y - lm[0].y);
+          const open = openFilter.update({
+            raw: rawOpen, gesture: top?.categoryName, gestureScore: top?.score,
+            palmX: lm[9].x * aspect, palmY: lm[9].y, handSize, t: performance.now(),
+            twistDeg: angleDeg, twistVel: twistVel, // 转手的时候锁住散开程度
+          });
+          control.spreadTarget = open;
+          const formed = open < 0.5;
+          if (formed !== lastFormed) { lastFormed = formed; onFormedChange(formed); }
+
+
+          if (debug) onStatus(`OPEN ${(open * 100).toFixed(0)}% (raw ${(rawOpen * 100).toFixed(0)}%) · ${top?.categoryName ?? '-'}${openFilter.twistLocked ? ' · TWIST-LOCK' : openFilter.frozen ? ' · HOLD' : ''} · TWIST ${angleDeg.toFixed(0)}°`);
         } else {
           // 手离开镜头：树停在当下的样子，不乱跳
           control.rotHand = 0; prevAngle = null; twistVel = 0; openFilter.handLost();
